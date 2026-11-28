@@ -89,7 +89,11 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "ON"), ("0", "OFF")], live: true },
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
-    Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: &[("", "ON (WITH KEYBOARD)"), ("0", "OFF"), ("1", "ON")], live: false },
+    // The stand-in pad as mouse and keyboard (gameinput.rs `kbm`); its mouse needs the capture.
+    Item { var: "VICTORY_KBM", label: "MOUSE AND KEYBOARD (F5: KEYS)", values: &[("", "ON"), ("0", "OFF")], live: false },
+    Item { var: "VICTORY_KBM_SENS", label: "MOUSE SENSITIVITY", values: &[("", "1"), ("0.5", "0.5"), ("0.75", "0.75"), ("1.5", "1.5"), ("2", "2"), ("3", "3")], live: false },
+    Item { var: "VICTORY_KBM_INVERT_Y", label: "MOUSE INVERT Y", values: UNSET_ON, live: false },
     Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD", values: UNSET_ON, live: false },
     Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (FASTER)")], live: false },
     Item { var: "VICTORY_MENU_RES", label: "SERIES X PICTURE", values: &[("1440", "2560X1440"), ("1080to1440", "1080P TO 1440P"), ("4k", "3840X2160")], live: false },

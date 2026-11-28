@@ -23,6 +23,8 @@ mod capture;
 #[cfg(windows)]
 mod compose;
 pub mod console;
+/// Keyboard and mouse layouts for the stand-in pad (the F5 overlay edits them).
+pub mod keymap;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]

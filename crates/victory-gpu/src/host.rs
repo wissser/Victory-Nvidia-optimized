@@ -4648,6 +4648,7 @@ mod card_steps;
 #[cfg(any(feature = "diagnostics", test))]
 pub(crate) mod indirects;
 mod font;
+mod keys;
 mod menu;
 mod panel;
 mod place;
@@ -10229,6 +10230,8 @@ struct Presenter {
     notice: panel::Notice,
     /// The F1 settings menu.
     menu: menu::Menu,
+    /// The F5 keyboard overlay.
+    keys: keys::Overlay,
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -10999,6 +11002,7 @@ impl Host {
             p.panel.draw(self, copy, &back, (width, height), format);
             p.notice.draw(self, copy, &back, (width, height), format);
             p.menu.draw(self, copy, &back, (width, height), format);
+            p.keys.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -11060,6 +11064,7 @@ impl Host {
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
             p.menu.frame();
+            p.keys.frame();
             p.meter.frame(p.hwnd);
             showing.end();
             #[cfg(feature = "diagnostics")]
@@ -11149,6 +11154,7 @@ impl Host {
                 panel: panel::Panel::new(),
                 notice: panel::Notice::new(),
                 menu: menu::Menu::new(),
+                keys: keys::Overlay::new(),
             })
         }
     }

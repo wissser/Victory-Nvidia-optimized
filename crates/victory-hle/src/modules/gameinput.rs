@@ -10,7 +10,7 @@
 // would trust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
@@ -168,6 +168,11 @@ trait Source: Send {
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
+    stand_in(keys, FALLBACK_BUTTONS.iter())
+}
+
+/// The stand-in pad of `keys`, its buttons by `table` (virtual key, button).
+fn stand_in<'a>(keys: &[KeyState], table: impl IntoIterator<Item = &'a (u8, u32)>) -> PadState {
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
@@ -176,8 +181,8 @@ fn fallback(keys: &[KeyState]) -> PadState {
         }
     };
     PadState {
-        buttons: FALLBACK_BUTTONS
-            .iter()
+        buttons: table
+            .into_iter()
             .filter(|(vk, _)| on(*vk) != 0.0)
             .fold(0, |all, (_, bit)| all | bit),
         left_trigger: on(b'Z'),
@@ -187,6 +192,135 @@ fn fallback(keys: &[KeyState]) -> PadState {
         right_x: on(b'L') - on(b'J'),
         right_y: on(b'I') - on(b'K'),
     }
+}
+
+/// Mouse and keyboard as a PC player expects them (`VICTORY_KBM`, on unless `0`).
+/// The title reads no mouse and drives with no key (it registers for pads and the
+/// keyboard, and walks by the keys alone), so the stand-in pad carries them: each
+/// key and mouse button stands for a pad control by the player's layout
+/// ([`victory_gpu::keymap`], edited in the F5 overlay), on foot or in a vehicle,
+/// and the mouse's motion is the right stick. Mouse motion needs
+/// `VICTORY_MOUSE_CAPTURE=1`.
+pub(super) fn kbm() -> bool {
+    std::env::var_os("VICTORY_KBM").is_none_or(|v| v != "0")
+}
+
+/// Presses of the layout's vehicle key (getting in or out) closer together than
+/// this (from the last one) do not switch the layer again.
+const KBM_VEHICLE_SETTLE_US: u64 = 1_500_000;
+/// The mouse buttons' virtual keys, by their bit in [`MouseState::buttons`].
+const MOUSE_KEYS: [u8; 5] = [0x01, 0x02, 0x04, 0x05, 0x06];
+/// Mouse speed (pixels a second, sensitivity 1) that pushes the stick fully.
+const KBM_FULL_SPEED: f32 = 2000.0;
+/// Seconds the stick takes to follow the mouse (a poll's motion is uneven).
+const KBM_SMOOTH: f32 = 0.02;
+
+/// `VICTORY_KBM_SENS` (1), `VICTORY_KBM_DEADZONE` (0.2: where the title's own
+/// dead zone ends, so slow motion still turns), `VICTORY_KBM_INVERT_Y=1`.
+struct KbmSettings {
+    sens: f32,
+    dead_zone: f32,
+    invert_y: bool,
+}
+
+fn kbm_settings() -> &'static KbmSettings {
+    static S: std::sync::LazyLock<KbmSettings> = std::sync::LazyLock::new(|| {
+        let num = |var: &str, default: f32, max: f32| {
+            std::env::var(var).ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).map_or(default, |v| v.clamp(0.0, max))
+        };
+        KbmSettings {
+            sens: num("VICTORY_KBM_SENS", 1.0, 20.0),
+            dead_zone: num("VICTORY_KBM_DEADZONE", 0.2, 0.9),
+            invert_y: std::env::var_os("VICTORY_KBM_INVERT_Y").is_some_and(|v| v == "1"),
+        }
+    });
+    &S
+}
+
+/// The stick value of a smoothed mouse speed: zero at rest, else past the dead zone.
+fn kbm_shape(v: f32, dead_zone: f32) -> f32 {
+    let m = v.abs();
+    if m < 0.01 { 0.0 } else { v.signum() * (dead_zone + (1.0 - dead_zone) * m.min(1.0)) }
+}
+
+/// The mouse's motion as a right stick, followed from poll to poll.
+#[derive(Default)]
+struct Look {
+    last: Option<(i64, i64)>,
+    at: Option<u64>,
+    x: f32,
+    y: f32,
+}
+
+impl Look {
+    /// The stick for `mouse` at `now` (microseconds); at rest without a mouse.
+    fn step(&mut self, mouse: Option<&MouseState>, now: u64, s: &KbmSettings) -> (f32, f32) {
+        let Some(m) = mouse else {
+            *self = Look::default();
+            return (0.0, 0.0);
+        };
+        let dt = self.at.map_or(POLL.as_secs_f32(), |t| (now.saturating_sub(t) as f32 / 1e6).clamp(0.001, 0.1));
+        let (dx, dy) = self.last.map_or((0, 0), |(x, y)| (m.position_x - x, m.position_y - y));
+        self.last = Some((m.position_x, m.position_y));
+        self.at = Some(now);
+        let speed = |d: i64| d as f32 / dt / KBM_FULL_SPEED * s.sens;
+        // Mouse down is screen y up; the stick's up is positive.
+        let (tx, ty) = (speed(dx), if s.invert_y { speed(dy) } else { -speed(dy) });
+        let a = 1.0 - (-dt / KBM_SMOOTH).exp();
+        self.x += (tx - self.x) * a;
+        self.y += (ty - self.y) * a;
+        (kbm_shape(self.x, s.dead_zone), kbm_shape(self.y, s.dead_zone))
+    }
+}
+
+/// The keys held and the mouse buttons pressed, as virtual keys.
+fn held_keys(keys: &[KeyState], mouse_buttons: u32) -> impl Iterator<Item = u8> + '_ {
+    keys.iter().map(|k| k.virtual_key).chain(
+        MOUSE_KEYS.iter().enumerate().filter(move |(i, _)| mouse_buttons & (1 << i) != 0).map(|(_, &vk)| vk),
+    )
+}
+
+/// The stand-in pad of the layout's layer (`driving`: the vehicle one): what the keys
+/// held and mouse buttons pressed stand for, and the mouse's stick `look`.
+fn kbm_pad(layout: &victory_gpu::keymap::Layout, keys: &[KeyState], look: (f32, f32), mouse_buttons: u32, driving: bool) -> PadState {
+    use victory_gpu::keymap::Out;
+    let mut pad = PadState::default();
+    let (mut lx, mut ly, mut rx, mut ry) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for vk in held_keys(keys, mouse_buttons) {
+        match layout.get(driving, vk) {
+            Out::A => pad.buttons |= A,
+            Out::B => pad.buttons |= B,
+            Out::X => pad.buttons |= X,
+            Out::Y => pad.buttons |= Y,
+            Out::Lb => pad.buttons |= LEFT_SHOULDER,
+            Out::Rb => pad.buttons |= RIGHT_SHOULDER,
+            Out::Ls => pad.buttons |= LEFT_STICK,
+            Out::Rs => pad.buttons |= RIGHT_STICK,
+            Out::View => pad.buttons |= VIEW,
+            Out::Menu => pad.buttons |= MENU,
+            Out::DUp => pad.buttons |= UP,
+            Out::DDown => pad.buttons |= DOWN,
+            Out::DLeft => pad.buttons |= LEFT,
+            Out::DRight => pad.buttons |= RIGHT,
+            Out::Lt => pad.left_trigger = 1.0,
+            Out::Rt => pad.right_trigger = 1.0,
+            Out::LUp => ly += 1.0,
+            Out::LDown => ly -= 1.0,
+            Out::LLeft => lx -= 1.0,
+            Out::LRight => lx += 1.0,
+            Out::RUp => ry += 1.0,
+            Out::RDown => ry -= 1.0,
+            Out::RLeft => rx -= 1.0,
+            Out::RRight => rx += 1.0,
+            Out::None | Out::Switch => {}
+        }
+    }
+    let further = |x: f32, y: f32| if y.abs() > x.abs() { y } else { x };
+    pad.left_x = lx.clamp(-1.0, 1.0);
+    pad.left_y = ly.clamp(-1.0, 1.0);
+    pad.right_x = further(rx.clamp(-1.0, 1.0), look.0);
+    pad.right_y = further(ry.clamp(-1.0, 1.0), look.1);
+    pad
 }
 
 /// Two pads as one: buttons of both, and of each axis and trigger the one
@@ -406,6 +540,14 @@ struct State {
     pending: Vec<Event>,
     /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
+    /// The mouse's motion as the PC layout's right stick ([`kbm`]).
+    look: Look,
+    /// The PC layout drives (W and S on the triggers); Caps Lock was down.
+    driving: bool,
+    drive_key: bool,
+    /// F was down at the last poll; when F was last pressed (microseconds).
+    vehicle_key: bool,
+    vehicle_at: Option<u64>,
 }
 
 pub struct Hub {
@@ -453,6 +595,11 @@ impl Hub {
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
+                look: Look::default(),
+                driving: false,
+                drive_key: false,
+                vehicle_key: false,
+                vehicle_at: None,
             }),
             returned: Condvar::new(),
         }));
@@ -540,9 +687,10 @@ impl State {
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        let stand_in = self.stand_in(&keys, mouse.as_ref(), now);
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            let pad = pads.into_iter().flatten().fold(stand_in, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
@@ -551,10 +699,37 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then_some(Value::Pad(stand_in));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
+    }
+
+    /// The stand-in pad: the keyboard's, or the player's layout's ([`kbm`]).
+    fn stand_in(&mut self, keys: &[KeyState], mouse: Option<&MouseState>, now: u64) -> PadState {
+        if !kbm() {
+            return fallback(keys);
+        }
+        let layout = victory_gpu::keymap::current();
+        let buttons = mouse.map_or(0, |m| m.buttons);
+        // A layer switch key flips at once; the vehicle key (getting in or out) at most
+        // once per attempt (presses in quick succession are one attempt).
+        let switch = held_keys(keys, buttons).any(|vk| layout.get(self.driving, vk) == victory_gpu::keymap::Out::Switch);
+        let vehicle = layout.vehicle_key.is_some_and(|vk| held_keys(keys, buttons).any(|k| k == vk));
+        let flip = switch && !self.drive_key
+            || vehicle && !self.vehicle_key && self.vehicle_at.is_none_or(|t| now.saturating_sub(t) >= KBM_VEHICLE_SETTLE_US);
+        if vehicle && !self.vehicle_key {
+            self.vehicle_at = Some(now);
+        }
+        if flip {
+            self.driving = !self.driving;
+            victory_gpu::keymap::switched(self.driving);
+            tracing::info!(driving = self.driving, "mouse and keyboard: the {} keys", if self.driving { "vehicle" } else { "on-foot" });
+        }
+        self.drive_key = switch;
+        self.vehicle_key = vehicle;
+        let look = self.look.step(mouse, now, kbm_settings());
+        kbm_pad(&layout, keys, look, buttons, self.driving)
     }
 
     /// Records a device's state: a reading when it changed, callbacks when
@@ -685,6 +860,14 @@ extern "system" fn current_reading(
     device: *const Device,
     out: Out,
 ) -> HRESULT {
+    asked(match kind {
+        k if k & GAMEPAD_KIND != 0 && k & (KEYBOARD_KIND | MOUSE_KIND) != 0 => "current reading: pad and keys or mouse",
+        k if k & GAMEPAD_KIND != 0 => "current reading: pad",
+        k if k & KEYBOARD_KIND != 0 && k & MOUSE_KIND != 0 => "current reading: keys and mouse",
+        k if k & KEYBOARD_KIND != 0 => "current reading: keys",
+        k if k & MOUSE_KIND != 0 => "current reading: mouse",
+        _ => "current reading: other kind",
+    });
     let hub = hub(this);
     let state = hub.state();
     let newest = |i: usize| {
@@ -1064,6 +1247,21 @@ static DEVICE: Table<21> = Table([
     unsupported::<0xa0> as *const (), //
 ]);
 
+/// What the title asks of its input, counted and said at 1, 2, 4, ... calls
+/// (which kinds it reads natively: pads, keys, the mouse).
+fn asked(what: &'static str) {
+    static SEEN: Mutex<Option<HashMap<&'static str, u64>>> = Mutex::new(None);
+    let n = {
+        let mut seen = lock(&SEEN);
+        let n = seen.get_or_insert_with(HashMap::new).entry(what).or_insert(0);
+        *n += 1;
+        *n
+    };
+    if n.is_power_of_two() && n <= 1 << 20 {
+        tracing::info!(calls = n, "input asked: {what}");
+    }
+}
+
 fn reading<'a>(this: *const Reading) -> &'a Reading {
     // SAFETY: a reading we handed out and the title still holds.
     unsafe { &*this }
@@ -1100,12 +1298,14 @@ extern "system" fn reading_device(this: *const Reading, out: *mut *const Device)
     }
 }
 extern "system" fn key_count(this: *const Reading) -> u32 {
+    asked("key count");
     match &reading(this).value {
         Value::Keys(keys) => keys.len() as u32,
         _ => 0,
     }
 }
 extern "system" fn key_state(this: *const Reading, count: u32, out: *mut KeyState) -> u32 {
+    asked("key state");
     let Value::Keys(keys) = &reading(this).value else {
         return 0;
     };
@@ -1118,6 +1318,7 @@ extern "system" fn key_state(this: *const Reading, count: u32, out: *mut KeyStat
     n as u32
 }
 extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bool {
+    asked("gamepad state");
     match &reading(this).value {
         Value::Pad(state) if !out.is_null() => {
             // SAFETY: checked non-null.
@@ -1128,6 +1329,7 @@ extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bo
     }
 }
 extern "system" fn mouse_state(this: *const Reading, out: *mut MouseState) -> bool {
+    asked("mouse state");
     if let Value::Mouse(state) = &reading(this).value && !out.is_null() {
         // SAFETY: the caller supplies room for one v0 mouse state.
         unsafe { out.write(*state) };
@@ -1268,7 +1470,7 @@ mod host {
     impl Source for Host {
         fn mouse(&mut self) -> Option<MouseState> {
             let delta = crate::modules::lifecycle::captured_mouse_delta()?;
-            let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+            let menu_open = victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) || victory_gpu::keymap::overlay_open();
             let buttons = if menu_open {
                 0
             } else {
@@ -1308,7 +1510,7 @@ mod host {
 
         fn keys(&mut self) -> Vec<KeyState> {
             // The F1 settings menu takes the keyboard while it is shown.
-            if victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+            if victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) || victory_gpu::keymap::overlay_open() {
                 return Vec::new();
             }
             let mut down = scripted();
@@ -1711,6 +1913,136 @@ mod tests {
     }
 
     #[test]
+    fn the_pc_layout_puts_keys_and_mouse_buttons_on_the_pad() {
+        let keys = [key(0x20), key(0xA0), key(b'R'), key(b'F'), key(b'W')];
+        let p = kbm_pad(&victory_gpu::keymap::Layout::default_layout(), &keys, (0.0, 0.0), 0b0_0011, false);
+        // GTA VI: Space jumps (A), Shift runs (left stick), R melee (X), F interacts (Y).
+        assert_eq!(p.buttons, A | LEFT_STICK | X | Y);
+        assert_eq!((p.left_y, p.right_trigger, p.left_trigger), (1.0, 1.0, 1.0));
+        // Ctrl crouches (B); middle button and the side buttons.
+        let p = kbm_pad(&victory_gpu::keymap::Layout::default_layout(), &[key(0xA2)], (0.0, 0.0), 0b1_1100, false);
+        assert_eq!(p.buttons, B | RIGHT_STICK | LEFT_SHOULDER | RIGHT_SHOULDER);
+        // Driving: the left button shoots (RB), not the accelerator; Space is the handbrake (A).
+        let p = kbm_pad(&victory_gpu::keymap::Layout::default_layout(), &[key(0x20)], (0.0, 0.0), 0b01, true);
+        assert_eq!((p.buttons, p.right_trigger), (A | RIGHT_SHOULDER, 0.0));
+        // Driving: W and S are the triggers, not the stick.
+        let p = kbm_pad(&victory_gpu::keymap::Layout::default_layout(), &[key(b'W')], (0.0, 0.0), 0, true);
+        assert_eq!((p.left_y, p.right_trigger, p.left_trigger), (0.0, 1.0, 0.0));
+        let p = kbm_pad(&victory_gpu::keymap::Layout::default_layout(), &[key(b'S')], (0.0, 0.0), 0, true);
+        assert_eq!((p.left_y, p.right_trigger, p.left_trigger), (0.0, 0.0, 1.0));
+        // The mouse's stick (no key of the default layout looks).
+        let p = kbm_pad(&victory_gpu::keymap::Layout::default_layout(), &[key(b'L')], (-0.4, 0.3), 0, false);
+        assert_eq!((p.right_x, p.right_y), (-0.4, 0.3));
+    }
+
+    #[test]
+    fn mouse_motion_turns_the_right_stick_past_the_dead_zone_and_settles() {
+        let s = KbmSettings { sens: 1.0, dead_zone: 0.2, invert_y: false };
+        let mut look = Look::default();
+        let mut mouse = MouseState::default();
+        assert_eq!(look.step(Some(&mouse), 0, &s), (0.0, 0.0));
+        // Right and down, 16 pixels each 8 ms (2000 px/s: the full stick), for a while.
+        let mut t = 0;
+        let mut stick = (0.0, 0.0);
+        for _ in 0..20 {
+            t += 8_000;
+            mouse.position_x += 16;
+            mouse.position_y += 16;
+            stick = look.step(Some(&mouse), t, &s);
+        }
+        assert!(stick.0 > 0.95 && stick.1 < -0.95, "{stick:?}");
+        // A slow move still turns: past the title's dead zone.
+        let mut slow = Look::default();
+        let mut m = MouseState::default();
+        slow.step(Some(&m), 0, &s);
+        let mut t = 0;
+        for _ in 0..20 {
+            t += 8_000;
+            m.position_x += 1;
+            stick = slow.step(Some(&m), t, &s);
+        }
+        assert!(stick.0 > 0.2 && stick.0 < 0.3, "{stick:?}");
+        // At rest again: back to the middle within a few polls.
+        for _ in 0..10 {
+            t += 8_000;
+            stick = slow.step(Some(&m), t, &s);
+        }
+        assert_eq!(stick, (0.0, 0.0));
+        // Inverted y: down is up.
+        let inv = KbmSettings { invert_y: true, ..s };
+        let mut look = Look::default();
+        let mut m = MouseState::default();
+        look.step(Some(&m), 0, &inv);
+        m.position_y += 16;
+        assert!(look.step(Some(&m), 8_000, &inv).1 > 0.2);
+        // No mouse: at rest.
+        assert_eq!(look.step(None, 16_000, &inv), (0.0, 0.0));
+    }
+
+    #[test]
+    fn caps_lock_toggles_driving_on_the_stand_in_pad() {
+        let (hub, host) = fake_with(true);
+        let pad = |hub: &Hub| match &hub.state().slots[FALLBACK].history.back().unwrap().value {
+            Value::Pad(p) => *p,
+            _ => unreachable!(),
+        };
+        host.lock().unwrap().keys = vec![key(b'W')];
+        hub.poll();
+        assert_eq!((pad(hub).left_y, pad(hub).right_trigger), (1.0, 0.0));
+        host.lock().unwrap().keys = vec![key(0x14)];
+        hub.poll();
+        host.lock().unwrap().keys = vec![key(b'W')];
+        hub.poll();
+        assert_eq!((pad(hub).left_y, pad(hub).right_trigger), (0.0, 1.0));
+        // Held, it toggles once; pressed again, walking.
+        host.lock().unwrap().keys = vec![key(0x14)];
+        hub.poll();
+        hub.poll();
+        host.lock().unwrap().keys = vec![key(b'W')];
+        hub.poll();
+        assert_eq!((pad(hub).left_y, pad(hub).right_trigger), (1.0, 0.0));
+        // F (into a vehicle) drives too; Space is the handbrake (A) either way.
+        host.lock().unwrap().keys = vec![key(b'F')];
+        hub.poll();
+        assert_eq!(pad(hub).buttons, Y);
+        host.lock().unwrap().keys = vec![key(b'W'), key(0x20)];
+        hub.poll();
+        assert_eq!((pad(hub).left_y, pad(hub).right_trigger, pad(hub).buttons), (0.0, 1.0, A));
+        // F again at once (mashed at the door): one attempt, still driving.
+        host.lock().unwrap().keys = vec![];
+        hub.poll();
+        host.lock().unwrap().keys = vec![key(b'F')];
+        hub.poll();
+        host.lock().unwrap().keys = vec![key(b'W')];
+        hub.poll();
+        assert_eq!((pad(hub).left_y, pad(hub).right_trigger), (0.0, 1.0));
+        // Caps Lock puts it right at once.
+        host.lock().unwrap().keys = vec![key(0x14)];
+        hub.poll();
+        host.lock().unwrap().keys = vec![key(b'W')];
+        hub.poll();
+        assert_eq!((pad(hub).left_y, pad(hub).right_trigger), (1.0, 0.0));
+    }
+
+    #[test]
+    fn the_pc_layout_takes_gta_v_keys_over_the_stand_in_pad() {
+        let p = kbm_pad(&victory_gpu::keymap::Layout::default_layout(), &[key(0x09)], (0.0, 0.0), 0, false);
+        assert_eq!(p.buttons, LEFT_SHOULDER);
+        let p = kbm_pad(&victory_gpu::keymap::Layout::default_layout(), &[key(b'Q')], (0.0, 0.0), 0, false);
+        assert_eq!(p.buttons, RIGHT_SHOULDER);
+        let p = kbm_pad(&victory_gpu::keymap::Layout::default_layout(), &[key(b'C')], (0.0, 0.0), 0, false);
+        assert_eq!((p.buttons, p.right_trigger), (RIGHT_STICK, 0.0));
+        let p = kbm_pad(&victory_gpu::keymap::Layout::default_layout(), &[key(b'H')], (0.0, 0.0), 0, false);
+        assert_eq!(p.buttons, B);
+        let p = kbm_pad(&victory_gpu::keymap::Layout::default_layout(), &[key(b'E'), key(b'M')], (0.0, 0.0), 0, false);
+        assert_eq!(p.buttons, Y | VIEW);
+        let p = kbm_pad(&victory_gpu::keymap::Layout::default_layout(), &[key(b'Z'), key(b'G'), key(0xA4)], (0.0, 0.0), 0, false);
+        assert_eq!((p.buttons, p.left_trigger), (DOWN | RIGHT_SHOULDER | RIGHT, 0.0));
+        let p = kbm_pad(&victory_gpu::keymap::Layout::default_layout(), &[key(0x1B)], (0.0, 0.0), 0, false);
+        assert_eq!(p.buttons, MENU);
+    }
+
+    #[test]
     fn mouse_motion_and_buttons_are_suppressed_while_settings_menu_is_open() {
         let mut mouse = MouseState::default();
         let active = apply_mouse_sample(&mut mouse, (12, -5), 0b11, false);
@@ -1807,16 +2139,13 @@ mod tests {
         release(r);
 
         let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
-        assert_eq!(
-            pad(r),
-            PadState {
-                buttons: A,
-                left_y: 1.0,
-                right_x: 1.0,
-                right_trigger: 1.0,
-                ..Default::default()
-            }
-        );
+        // The PC layout (`VICTORY_KBM`, on): C looks behind; the trigger is the mouse's.
+        let expected = if kbm() {
+            PadState { buttons: A | RIGHT_STICK, left_y: 1.0, ..Default::default() }
+        } else {
+            PadState { buttons: A, left_y: 1.0, right_x: 1.0, right_trigger: 1.0, ..Default::default() }
+        };
+        assert_eq!(pad(r), expected);
         release(r);
         // A keyboard reading is no gamepad reading.
         assert_eq!(current(hub, GAMEPAD_KIND, KEYBOARD), Err(READING_NOT_FOUND));
